@@ -116,6 +116,16 @@ This gives you:
 
 For service meshes (Istio/Linkerd), the same approach works because `cgroup/connect4` fires before the sidecar proxy's iptables rules redirect traffic. If the mesh uses eBPF (Cilium), we detect this and read Cilium's own maps for service identity.
 
+The IPv6 side is symmetric: `cgroup/connect6` performs the same pre-DNAT capture for `AF_INET6` connections, and `sock_ops` handles both families.
+
+### 2.2b Dual-stack, IPv6-only, and DNS64/NAT64 ([DEC-012](decisions/DEC-012-dual-stack-ipv6-nat64.md))
+
+Tollwing attributes traffic across four cluster modes — IPv4, dual-stack, IPv6-only, and IPv6-only with DNS64 — using one contract: **the data plane tags every flow key and lifecycle event with an address `family` and carries both an IPv4 `u32` and an IPv6 `[16]byte` address; userspace decodes family-aware into `netip.Addr` at the `pkg/ebpf` boundary, and everything above it (classifier, intent cache, poller, enricher) speaks `netip.Addr`.** A byte-array address needs no endianness reinterpretation, so it round-trips on any host (contrast the IPv4 `u32` native-endian contract, [DEC-009](decisions/DEC-009-canonical-bpf-ip-byte-order.md), which becomes the v4 leg of the family-aware decoder).
+
+Cluster-internal vs. private vs. public classification is address-family agnostic: Go's `netip` predicates already cover IPv6 ULA (`fc00::/7`), loopback (`::1`), and link-local (`fe80::/10`), and pod/service CIDRs are fed from the informer's dual-stack `PodCIDRs`/`ClusterIPs`.
+
+**DNS64/NAT64:** on an IPv6-only cluster a DNS64 resolver synthesizes `AAAA` records that embed an IPv4 target in the NAT64 prefix (`64:ff9b::/96` by default, RFC 6052); a NAT64 gateway translates the flow on egress. Before classifying, the classifier unmaps a NAT64 destination to its embedded IPv4 and classifies on the true target — so such a flow reports `internet_egress` (or the correct internal class if the embedded IPv4 is a cluster range) rather than defaulting to internet egress blindly. The prefix set is operator-configurable (`Classifier.SetNAT64Prefixes`).
+
 ### 2.3 BPF Map Architecture
 
 ```c
@@ -150,12 +160,14 @@ struct {
 
 // ====== PRE-DNAT RESOLUTION ======
 
-// Populated by cgroup/connect4, read by sock_ops.
+// Populated by cgroup/connect4 (and cgroup/connect6 for IPv6), read by sock_ops.
 // Short-lived: entries removed after sock_ops reads them.
 struct original_dst {
-    u32 ip;
+    u32 ip;             // IPv4 (network byte order), 0 for IPv6
     u16 port;
-    u16 pad;
+    u8  family;         // AF_INET / AF_INET6
+    u8  pad;
+    u8  ip6[16];        // IPv6 destination (for AF_INET6)
 };
 
 struct {
@@ -170,15 +182,21 @@ struct {
 // Per-flow byte counters, flushed to userspace periodically.
 // Key is a 5-tuple hash. Value accumulates bytes.
 // This reduces perf event volume by 100-1000x.
+// Dual-stack (DEC-012): every key is tagged with an address family and carries
+// both the IPv4 (u32) and IPv6 ([16]byte) address. IPv4 flows leave the v6
+// arrays zero; IPv6 flows leave the u32 fields zero and set family=AF_INET6.
 struct flow_key {
-    u32 src_ip;
-    u32 dst_ip;
+    u32 src_ip;         // IPv4 (network byte order), 0 for IPv6
+    u32 dst_ip;         // IPv4 (network byte order), 0 for IPv6
     u16 src_port;
     u16 dst_port;
     u32 pid;
     u8  protocol;
     u8  direction;
-    u16 pad;
+    u8  family;         // AF_INET / AF_INET6
+    u8  pad;
+    u8  src_ip6[16];    // IPv6 source (for AF_INET6)
+    u8  dst_ip6[16];    // IPv6 destination (for AF_INET6)
 };
 
 struct flow_metrics {

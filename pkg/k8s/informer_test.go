@@ -69,6 +69,53 @@ func TestInformer_OnPod(t *testing.T) {
 	}
 }
 
+// TestInformer_OnPod_DualStack verifies that both the IPv4 and IPv6 addresses
+// of a dual-stack pod (Status.PodIPs) are indexed, not just the primary
+// Status.PodIP — and that both are removed on delete (DEC-012).
+func TestInformer_OnPod_DualStack(t *testing.T) {
+	inf := newTestInformer()
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ds-pod", Namespace: "default"},
+		Spec:       corev1.PodSpec{NodeName: "node-1"},
+		Status: corev1.PodStatus{
+			PodIP: "10.0.1.50",
+			PodIPs: []corev1.PodIP{
+				{IP: "10.0.1.50"},
+				{IP: "fd00:10:244::5"},
+			},
+		},
+	}
+	inf.onPod(pod)
+
+	if inf.LookupPodIP("10.0.1.50") == nil {
+		t.Error("IPv4 pod IP not indexed")
+	}
+	if inf.LookupPodIP("fd00:10:244::5") == nil {
+		t.Error("IPv6 pod IP (from PodIPs) not indexed")
+	}
+
+	inf.onPodDelete(pod)
+	if inf.LookupPodIP("10.0.1.50") != nil || inf.LookupPodIP("fd00:10:244::5") != nil {
+		t.Error("dual-stack pod IPs not fully removed on delete")
+	}
+}
+
+// TestInformer_OnPod_IPv6Only verifies a single-stack IPv6 pod (PodIP is the
+// IPv6 address) is indexed correctly.
+func TestInformer_OnPod_IPv6Only(t *testing.T) {
+	inf := newTestInformer()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "v6-pod", Namespace: "default"},
+		Spec:       corev1.PodSpec{NodeName: "node-1"},
+		Status:     corev1.PodStatus{PodIP: "fd00:10:244::9"},
+	}
+	inf.onPod(pod)
+	if inf.LookupPodIP("fd00:10:244::9") == nil {
+		t.Error("IPv6-only pod IP not indexed")
+	}
+}
+
 func TestInformer_OnPodDelete(t *testing.T) {
 	inf := newTestInformer()
 

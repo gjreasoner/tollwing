@@ -1,22 +1,10 @@
 package classifier
 
 import (
-	"encoding/binary"
 	"log/slog"
 	"net/netip"
 	"testing"
 )
-
-// ipToNBO builds the uint32 IPv4 value exactly as the BPF data plane delivers
-// it to the classifier: the kernel writes the address in network byte order and
-// the BPF struct is decoded native-endian, so we load the address bytes
-// native-endian here too. This makes the unit tests exercise the real decode
-// contract (DEC-009) instead of a self-consistent big-endian shortcut that
-// masked the cross-AZ misclassification bug.
-func ipToNBO(s string) uint32 {
-	b := netip.MustParseAddr(s).As4()
-	return binary.NativeEndian.Uint32(b[:])
-}
 
 func newTestResolver() *ZoneResolver {
 	r := NewZoneResolver(slog.Default())
@@ -30,8 +18,8 @@ func TestClassify_SameZone(t *testing.T) {
 
 	c := New(r)
 	result := c.Classify(FlowInfo{
-		SrcIP: ipToNBO("10.0.1.10"),
-		DstIP: ipToNBO("10.0.1.20"),
+		SrcAddr: netip.MustParseAddr("10.0.1.10"),
+		DstAddr: netip.MustParseAddr("10.0.1.20"),
 	})
 
 	if result.Type != SameZone {
@@ -49,8 +37,8 @@ func TestClassify_CrossAZ(t *testing.T) {
 
 	c := New(r)
 	result := c.Classify(FlowInfo{
-		SrcIP: ipToNBO("10.0.1.10"),
-		DstIP: ipToNBO("10.0.2.20"),
+		SrcAddr: netip.MustParseAddr("10.0.1.10"),
+		DstAddr: netip.MustParseAddr("10.0.2.20"),
 	})
 
 	if result.Type != CrossAZ {
@@ -65,8 +53,8 @@ func TestClassify_CrossRegion(t *testing.T) {
 
 	c := New(r)
 	result := c.Classify(FlowInfo{
-		SrcIP: ipToNBO("10.0.1.10"),
-		DstIP: ipToNBO("10.0.2.20"),
+		SrcAddr: netip.MustParseAddr("10.0.1.10"),
+		DstAddr: netip.MustParseAddr("10.0.2.20"),
 	})
 
 	if result.Type != CrossRegion {
@@ -79,8 +67,8 @@ func TestClassify_InternetEgress(t *testing.T) {
 	c := New(r)
 
 	result := c.Classify(FlowInfo{
-		SrcIP: ipToNBO("10.0.1.10"),
-		DstIP: ipToNBO("8.8.8.8"),
+		SrcAddr: netip.MustParseAddr("10.0.1.10"),
+		DstAddr: netip.MustParseAddr("8.8.8.8"),
 	})
 
 	if result.Type != InternetEgress {
@@ -103,8 +91,8 @@ func TestClassify_RealBPFByteOrder(t *testing.T) {
 	c := New(r)
 
 	result := c.Classify(FlowInfo{
-		SrcIP: ipToNBO("10.244.2.2"),
-		DstIP: ipToNBO("10.96.14.74"),
+		SrcAddr: netip.MustParseAddr("10.244.2.2"),
+		DstAddr: netip.MustParseAddr("10.96.14.74"),
 	})
 	if result.Type == InternetEgress {
 		t.Fatalf("in-cluster flow misclassified as internet_egress — IP byte order reversed (DEC-009)")
@@ -120,8 +108,8 @@ func TestClassify_NATGateway(t *testing.T) {
 	c.SetNATGatewayIPs([]netip.Addr{netip.MustParseAddr("10.0.99.1")})
 
 	result := c.Classify(FlowInfo{
-		SrcIP: ipToNBO("10.0.1.10"),
-		DstIP: ipToNBO("10.0.99.1"),
+		SrcAddr: netip.MustParseAddr("10.0.1.10"),
+		DstAddr: netip.MustParseAddr("10.0.99.1"),
 	})
 
 	if result.Type != NATGatewayEgress {
@@ -135,8 +123,8 @@ func TestClassify_VPCPeering(t *testing.T) {
 	c.SetVPCPeeringCIDRs([]netip.Prefix{netip.MustParsePrefix("52.94.0.0/16")})
 
 	result := c.Classify(FlowInfo{
-		SrcIP: ipToNBO("10.0.1.10"),
-		DstIP: ipToNBO("52.94.1.50"),
+		SrcAddr: netip.MustParseAddr("10.0.1.10"),
+		DstAddr: netip.MustParseAddr("52.94.1.50"),
 	})
 
 	if result.Type != VPCPeering {
@@ -150,8 +138,8 @@ func TestClassify_TransitGateway(t *testing.T) {
 	c.SetTransitGatewayCIDRs([]netip.Prefix{netip.MustParsePrefix("100.64.0.0/16")})
 
 	result := c.Classify(FlowInfo{
-		SrcIP: ipToNBO("10.0.1.10"),
-		DstIP: ipToNBO("100.64.5.10"),
+		SrcAddr: netip.MustParseAddr("10.0.1.10"),
+		DstAddr: netip.MustParseAddr("100.64.5.10"),
 	})
 
 	if result.Type != TransitGateway {
@@ -165,8 +153,8 @@ func TestClassify_VPCEndpoint(t *testing.T) {
 	c.SetVPCEndpointCIDRs([]netip.Prefix{netip.MustParsePrefix("3.5.0.0/16")})
 
 	result := c.Classify(FlowInfo{
-		SrcIP: ipToNBO("10.0.1.10"),
-		DstIP: ipToNBO("3.5.1.100"),
+		SrcAddr: netip.MustParseAddr("10.0.1.10"),
+		DstAddr: netip.MustParseAddr("3.5.1.100"),
 	})
 
 	if result.Type != VPCEndpoint {
@@ -179,8 +167,8 @@ func TestClassify_UnknownWhenNoZones(t *testing.T) {
 	c := New(r)
 
 	result := c.Classify(FlowInfo{
-		SrcIP: ipToNBO("10.0.1.10"),
-		DstIP: ipToNBO("10.0.2.20"),
+		SrcAddr: netip.MustParseAddr("10.0.1.10"),
+		DstAddr: netip.MustParseAddr("10.0.2.20"),
 	})
 
 	if result.Type != Unknown {

@@ -58,6 +58,29 @@ static __always_inline bool is_sidecar_port(__u16 port)
 	}
 }
 
+// is_v6_loopback reports whether a 16-byte IPv6 address is ::1. Byte-order
+// independent: ::1 is fifteen zero bytes followed by 0x01, in any endianness.
+static __always_inline bool is_v6_loopback(const __u8 *ip6)
+{
+#pragma clang loop unroll(full)
+	for (int i = 0; i < 15; i++) {
+		if (ip6[i] != 0)
+			return false;
+	}
+	return ip6[15] == 1;
+}
+
+// skops_v6_loopback reports whether both ends of a sock_ops IPv6 connection are
+// ::1. sock_ops address fields are __u32[4] in network byte order; ::1 is
+// zeros in words 0-2 and network-order 1 (bpf_htonl(1)) in word 3.
+static __always_inline bool skops_v6_loopback(struct bpf_sock_ops *skops)
+{
+	return skops->local_ip6[0] == 0 && skops->local_ip6[1] == 0 &&
+	       skops->local_ip6[2] == 0 && skops->local_ip6[3] == bpf_htonl(1) &&
+	       skops->remote_ip6[0] == 0 && skops->remote_ip6[1] == 0 &&
+	       skops->remote_ip6[2] == 0 && skops->remote_ip6[3] == bpf_htonl(1);
+}
+
 // ============================================================================
 // Helper: update per-cgroup cost accumulator (kernel 6.3+).
 // Uses bpf_cgrp_storage_get() — nop if map doesn't exist on older kernels.
@@ -106,6 +129,29 @@ static __always_inline void cgroup_cost_new_conn(struct bpf_sock_ops *skops) {}
 #endif
 
 // ============================================================================
+// Helper: build a flow_key from a conn_info, carrying IPv4 or IPv6 addresses.
+// The family field disambiguates: for AF_INET6 the __u32 v4 fields stay 0 and
+// the 16-byte address arrays are copied; for AF_INET the arrays stay zero.
+// ============================================================================
+
+static __always_inline void fill_flow_key(struct flow_key *fk,
+                                          struct conn_info *conn)
+{
+	fk->src_ip    = conn->src_ip;
+	fk->dst_ip    = conn->dst_ip;
+	fk->src_port  = conn->src_port;
+	fk->dst_port  = conn->dst_port;
+	fk->pid       = conn->pid;
+	fk->protocol  = conn->protocol;
+	fk->direction = conn->direction;
+	fk->family    = conn->family;
+	if (conn->family == AF_INET6) {
+		__builtin_memcpy(fk->src_ip6, conn->src_ip6, 16);
+		__builtin_memcpy(fk->dst_ip6, conn->dst_ip6, 16);
+	}
+}
+
+// ============================================================================
 // Helper: populate sk_cost_storage on connection establish (for BPF iterators).
 // ============================================================================
 
@@ -122,13 +168,7 @@ static __always_inline void populate_sk_cost_meta(struct bpf_sock_ops *skops,
 	if (!meta)
 		return;
 
-	meta->fk.src_ip    = conn->src_ip;
-	meta->fk.dst_ip    = conn->dst_ip;
-	meta->fk.src_port  = conn->src_port;
-	meta->fk.dst_port  = conn->dst_port;
-	meta->fk.pid       = conn->pid;
-	meta->fk.protocol  = conn->protocol;
-	meta->fk.direction = conn->direction;
+	fill_flow_key(&meta->fk, conn);
 	meta->tx_bytes     = 0;
 	meta->rx_bytes     = 0;
 	meta->retransmit_bytes = 0;
@@ -147,9 +187,13 @@ static __always_inline bool detect_sidecar(struct bpf_sock_ops *skops)
 	__u16 local_port = skops->local_port;
 	__u16 remote_port = bpf_ntohl(skops->remote_port);
 
-	// Detect loopback connections (both ends 127.0.0.1).
-	bool is_loopback = (local_ip == bpf_htonl(0x7F000001) &&
-	                    remote_ip == bpf_htonl(0x7F000001));
+	// Detect loopback connections (both ends 127.0.0.1 for IPv4, ::1 for IPv6).
+	bool is_loopback;
+	if (skops->family == AF_INET6)
+		is_loopback = skops_v6_loopback(skops);
+	else
+		is_loopback = (local_ip == bpf_htonl(0x7F000001) &&
+		               remote_ip == bpf_htonl(0x7F000001));
 
 	// Detect known sidecar ports.
 	bool sidecar_port = is_sidecar_port(local_port) || is_sidecar_port(remote_port);
@@ -177,9 +221,14 @@ static __always_inline bool is_sidecar_socket_cookie(__u64 cookie,
 	// We check by examining the conn_info for loopback addresses.
 	if (!conn)
 		return false;
-	__u32 lo = bpf_htonl(0x7F000001);
-	if (conn->src_ip == lo && conn->dst_ip == lo)
-		return true;
+	if (conn->family == AF_INET6) {
+		if (is_v6_loopback(conn->src_ip6) && is_v6_loopback(conn->dst_ip6))
+			return true;
+	} else {
+		__u32 lo = bpf_htonl(0x7F000001);
+		if (conn->src_ip == lo && conn->dst_ip == lo)
+			return true;
+	}
 	if (is_sidecar_port(conn->src_port) || is_sidecar_port(conn->dst_port))
 		return true;
 	return false;
@@ -239,6 +288,7 @@ int tollwing_connect4(struct bpf_sock_addr *ctx)
 	struct original_dst dst = {};
 	dst.ip       = ctx->user_ip4;
 	dst.port     = bpf_ntohl(ctx->user_port) >> 16;
+	dst.family   = AF_INET;
 	dst.pid      = bpf_get_current_pid_tgid() >> 32;
 	dst.cgroupid = bpf_get_current_cgroup_id();
 	bpf_get_current_comm(&dst.comm, sizeof(dst.comm));
@@ -249,6 +299,7 @@ int tollwing_connect4(struct bpf_sock_addr *ctx)
 	// establish phase. This enables udp_sendmsg/udp_recvmsg byte counting.
 	if (proto == IPPROTO_UDP) {
 		struct conn_info conn = {};
+		conn.family            = AF_INET;
 		conn.dst_ip            = ctx->user_ip4;
 		conn.original_dst_ip   = ctx->user_ip4;
 		conn.dst_port          = dst.port;
@@ -269,6 +320,7 @@ int tollwing_connect4(struct bpf_sock_addr *ctx)
 
 	evt->type               = EVENT_CONNECT;
 	evt->protocol           = proto;
+	evt->family             = AF_INET;
 	evt->pid                = bpf_get_current_pid_tgid() >> 32;
 	evt->cookie             = cookie;
 	evt->cgroupid           = bpf_get_current_cgroup_id();
@@ -318,6 +370,25 @@ int tollwing_connect6(struct bpf_sock_addr *ctx)
 
 	bpf_map_update_elem(&cookie_to_original_dst, &cookie, &dst, BPF_ANY);
 
+	// For UDP: create a connections entry directly since there's no sock_ops
+	// establish phase — mirrors the IPv4 path in tollwing_connect4 so that
+	// udp_sendmsg byte counting fires for IPv6 UDP (notably DNS over IPv6).
+	if (proto == IPPROTO_UDP) {
+		struct conn_info conn = {};
+		conn.family            = AF_INET6;
+		conn.dst_port          = dst.port;
+		conn.original_dst_port = dst.port;
+		conn.pid               = dst.pid;
+		conn.cgroupid          = dst.cgroupid;
+		conn.start_ns          = bpf_ktime_get_ns();
+		conn.protocol          = IPPROTO_UDP;
+		conn.direction         = 0; // outgoing
+		conn.state             = 1;
+		__builtin_memcpy(conn.dst_ip6, dst.ip6, 16);
+		__builtin_memcpy(conn.original_dst_ip6, dst.ip6, 16);
+		bpf_map_update_elem(&connections, &cookie, &conn, BPF_NOEXIST);
+	}
+
 	struct connect_event *evt;
 	evt = bpf_ringbuf_reserve(&events, sizeof(*evt), 0);
 	if (!evt)
@@ -325,11 +396,13 @@ int tollwing_connect6(struct bpf_sock_addr *ctx)
 
 	evt->type               = EVENT_CONNECT;
 	evt->protocol           = proto;
+	evt->family             = AF_INET6;
 	evt->pid                = dst.pid;
 	evt->cookie             = cookie;
 	evt->cgroupid           = dst.cgroupid;
 	evt->original_dst_port  = dst.port;
 	evt->timestamp_ns       = bpf_ktime_get_ns();
+	__builtin_memcpy(evt->original_dst_ip6, dst.ip6, 16);
 	bpf_get_current_comm(&evt->comm, sizeof(evt->comm));
 
 	bpf_ringbuf_submit(evt, 0);
@@ -369,11 +442,12 @@ static __always_inline void handle_established(struct bpf_sock_ops *skops,
 	// For passive (incoming), there's no pre-DNAT entry — that's expected.
 	// PID and cgroup ID are captured in cgroup/connect4 context where
 	// bpf_get_current_pid_tgid is reliably available.
-	__u32 orig_ip   = 0;
-	__u16 orig_port = 0;
-	__u32 pid       = 0;
-	__u64 cgroupid  = 0;
-	char  comm[16]  = {};
+	__u32 orig_ip     = 0;
+	__u16 orig_port   = 0;
+	__u32 pid         = 0;
+	__u64 cgroupid    = 0;
+	char  comm[16]    = {};
+	__u8  orig_ip6[16] = {};
 
 	if (direction == 0) { // outgoing
 		struct original_dst *orig;
@@ -384,6 +458,7 @@ static __always_inline void handle_established(struct bpf_sock_ops *skops,
 			pid       = orig->pid;
 			cgroupid  = orig->cgroupid;
 			__builtin_memcpy(comm, orig->comm, sizeof(comm));
+			__builtin_memcpy(orig_ip6, orig->ip6, 16);
 			// Delete — this was a short-lived correlation entry.
 			bpf_map_delete_elem(&cookie_to_original_dst, &cookie);
 		}
@@ -418,6 +493,8 @@ static __always_inline void handle_established(struct bpf_sock_ops *skops,
 		*(__u32 *)&conn.dst_ip6[4]  = skops->remote_ip6[1];
 		*(__u32 *)&conn.dst_ip6[8]  = skops->remote_ip6[2];
 		*(__u32 *)&conn.dst_ip6[12] = skops->remote_ip6[3];
+		// pre-DNAT ClusterIP recovered from cgroup/connect6 (zero if none).
+		__builtin_memcpy(conn.original_dst_ip6, orig_ip6, 16);
 	}
 
 	bpf_map_update_elem(&connections, &cookie, &conn, BPF_ANY);
@@ -434,13 +511,7 @@ static __always_inline void handle_established(struct bpf_sock_ops *skops,
 	// ---- Seed flow_aggregates with conn_count=1, zero bytes ----
 	{
 		struct flow_key fk = {};
-		fk.src_ip    = conn.src_ip;
-		fk.dst_ip    = conn.dst_ip;
-		fk.src_port  = conn.src_port;
-		fk.dst_port  = dst_port;
-		fk.pid       = pid;
-		fk.protocol  = IPPROTO_TCP;
-		fk.direction = direction;
+		fill_flow_key(&fk, &conn);
 
 		struct flow_metrics *existing = bpf_map_lookup_elem(&flow_aggregates, &fk);
 		if (existing) {
@@ -463,6 +534,7 @@ static __always_inline void handle_established(struct bpf_sock_ops *skops,
 	evt->type               = EVENT_ESTABLISH;
 	evt->direction          = direction;
 	evt->protocol           = IPPROTO_TCP;
+	evt->family             = conn.family;
 	evt->pid                = pid;
 	evt->cookie             = cookie;
 	evt->cgroupid           = conn.cgroupid;
@@ -474,6 +546,11 @@ static __always_inline void handle_established(struct bpf_sock_ops *skops,
 	evt->original_dst_port  = orig_port;
 	evt->timestamp_ns       = now;
 	__builtin_memcpy(evt->comm, comm, sizeof(evt->comm));
+	if (conn.family == AF_INET6) {
+		__builtin_memcpy(evt->src_ip6, conn.src_ip6, 16);
+		__builtin_memcpy(evt->dst_ip6, conn.dst_ip6, 16);
+		__builtin_memcpy(evt->original_dst_ip6, orig_ip6, 16);
+	}
 
 	bpf_ringbuf_submit(evt, 0);
 }
@@ -508,6 +585,7 @@ static __always_inline void handle_state_change(struct bpf_sock_ops *skops)
 	evt->type               = EVENT_CLOSE;
 	evt->direction          = conn->direction;
 	evt->protocol           = conn->protocol;
+	evt->family             = conn->family;
 	evt->pid                = conn->pid;
 	evt->cookie             = cookie;
 	evt->src_ip             = conn->src_ip;
@@ -522,6 +600,11 @@ static __always_inline void handle_state_change(struct bpf_sock_ops *skops)
 	evt->retransmit_count   = conn->retransmit_count;
 	evt->duration_ns        = now - conn->start_ns;
 	evt->timestamp_ns       = now;
+	if (conn->family == AF_INET6) {
+		__builtin_memcpy(evt->src_ip6, conn->src_ip6, 16);
+		__builtin_memcpy(evt->dst_ip6, conn->dst_ip6, 16);
+		__builtin_memcpy(evt->original_dst_ip6, conn->original_dst_ip6, 16);
+	}
 
 	bpf_ringbuf_submit(evt, 0);
 
@@ -589,13 +672,7 @@ static __always_inline void update_flow_aggregate(struct conn_info *conn,
                                                   __u64 rx_delta)
 {
 	struct flow_key key = {};
-	key.src_ip    = conn->src_ip;
-	key.dst_ip    = conn->dst_ip;
-	key.src_port  = conn->src_port;
-	key.dst_port  = conn->dst_port;
-	key.pid       = conn->pid;
-	key.protocol  = conn->protocol;
-	key.direction = conn->direction;
+	fill_flow_key(&key, conn);
 
 	struct flow_metrics *val = bpf_map_lookup_elem(&flow_aggregates, &key);
 	if (val) {
@@ -803,13 +880,7 @@ int BPF_PROG(tollwing_tcp_retransmit, struct sock *sk, struct sk_buff *skb, int 
 
 	// Update flow_aggregates retransmit counters.
 	struct flow_key key = {};
-	key.src_ip    = conn->src_ip;
-	key.dst_ip    = conn->dst_ip;
-	key.src_port  = conn->src_port;
-	key.dst_port  = conn->dst_port;
-	key.pid       = conn->pid;
-	key.protocol  = conn->protocol;
-	key.direction = conn->direction;
+	fill_flow_key(&key, conn);
 
 	struct flow_metrics *val = bpf_map_lookup_elem(&flow_aggregates, &key);
 	if (val) {
@@ -854,13 +925,7 @@ int BPF_PROG(tollwing_tcp_loss_probe, struct sock *sk)
 
 	// Update flow_aggregates.
 	struct flow_key key = {};
-	key.src_ip    = conn->src_ip;
-	key.dst_ip    = conn->dst_ip;
-	key.src_port  = conn->src_port;
-	key.dst_port  = conn->dst_port;
-	key.pid       = conn->pid;
-	key.protocol  = conn->protocol;
-	key.direction = conn->direction;
+	fill_flow_key(&key, conn);
 
 	struct flow_metrics *val = bpf_map_lookup_elem(&flow_aggregates, &key);
 	if (val) {

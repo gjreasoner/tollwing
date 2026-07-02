@@ -10,13 +10,18 @@
 // dialed service rather than the post-DNAT backend pod it happened to land on.
 package intent
 
-import "sync"
+import (
+	"net/netip"
+	"sync"
+)
 
 // Key identifies a connection by the same fields the BPF flow_aggregates key
 // uses, so an establish event and a poll snapshot for one connection collide.
+// Addresses are netip.Addr (comparable, dual-stack IPv4/IPv6), so an IPv6
+// ClusterIP is a first-class key just like an IPv4 one (DEC-012).
 type Key struct {
-	SrcIP     uint32
-	DstIP     uint32
+	SrcAddr   netip.Addr
+	DstAddr   netip.Addr
 	SrcPort   uint16
 	DstPort   uint16
 	PID       uint32
@@ -26,7 +31,7 @@ type Key struct {
 
 // Dst is the pre-DNAT (original) destination recovered for a connection.
 type Dst struct {
-	IP   uint32
+	Addr netip.Addr
 	Port uint16
 }
 

@@ -276,13 +276,16 @@ func (inf *Informer) onPod(pod *corev1.Pod) {
 		}
 	}
 
-	// Map pod IP → pod.
-	if pod.Status.PodIP != "" {
-		inf.podIPToMeta[pod.Status.PodIP] = meta
+	// Map every pod IP → pod. Dual-stack pods expose both an IPv4 and an IPv6
+	// address in Status.PodIPs (Status.PodIP is only the first); mapping just
+	// the primary would drop all flows on the second family (DEC-012).
+	zone, haveZone := inf.nodeZones[pod.Spec.NodeName]
+	for _, ip := range podIPsOf(pod) {
+		inf.podIPToMeta[ip] = meta
 
 		// Feed the zone resolver if we know the node's zone.
-		if zone, ok := inf.nodeZones[pod.Spec.NodeName]; ok && inf.OnZoneUpdate != nil {
-			if addr, err := netip.ParseAddr(pod.Status.PodIP); err == nil {
+		if haveZone && inf.OnZoneUpdate != nil {
+			if addr, err := netip.ParseAddr(ip); err == nil {
 				inf.OnZoneUpdate(addr, zone)
 			}
 		}
@@ -322,8 +325,34 @@ func (inf *Informer) onPodDelete(obj interface{}) {
 			delete(inf.containerToPod, cid)
 		}
 	}
-	delete(inf.podIPToMeta, pod.Status.PodIP)
+	for _, ip := range podIPsOf(pod) {
+		delete(inf.podIPToMeta, ip)
+	}
 	delete(inf.podNameToMeta, pod.Namespace+"/"+pod.Name)
+}
+
+// podIPsOf returns the pod's IP addresses, dual-stack aware: it merges the
+// singular Status.PodIP with the plural Status.PodIPs (deduplicated, order
+// preserved). On an IPv6-only cluster PodIP is the IPv6 address; on dual-stack
+// PodIPs carries both families (DEC-012).
+func podIPsOf(pod *corev1.Pod) []string {
+	out := make([]string, 0, len(pod.Status.PodIPs)+1)
+	seen := make(map[string]struct{}, len(pod.Status.PodIPs)+1)
+	add := func(ip string) {
+		if ip == "" {
+			return
+		}
+		if _, dup := seen[ip]; dup {
+			return
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	add(pod.Status.PodIP)
+	for _, p := range pod.Status.PodIPs {
+		add(p.IP)
+	}
+	return out
 }
 
 func (inf *Informer) onNode(node *corev1.Node) {

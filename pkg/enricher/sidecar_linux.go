@@ -5,6 +5,7 @@ package enricher
 import (
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -70,8 +71,8 @@ func (sd *SidecarDetector) InvalidatePID(pid uint32) {
 // be attributed to the application (true) or the sidecar (false).
 // For external connections originating from a sidecar cgroup, cost should
 // go to the application that initiated the original loopback connection.
-func (sd *SidecarDetector) ShouldAttributeToApp(pid uint32, srcIP, dstIP uint32) bool {
-	if IsLoopback(srcIP, dstIP) {
+func (sd *SidecarDetector) ShouldAttributeToApp(pid uint32, srcAddr, dstAddr netip.Addr) bool {
+	if IsLoopback(srcAddr, dstAddr) {
 		return false // internal traffic, skip entirely
 	}
 	return sd.IsSidecarProcess(pid)

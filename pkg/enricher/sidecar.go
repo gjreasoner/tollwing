@@ -2,7 +2,6 @@
 package enricher
 
 import (
-	"encoding/binary"
 	"net/netip"
 )
 
@@ -30,20 +29,11 @@ func IsSidecarPort(port uint16) bool {
 	return ok
 }
 
-// IsLoopback reports whether both endpoints are loopback (127/8) — the
-// sidecar-internal / same-host case. srcIP and dstIP are BPF IP fields:
-// network-order bytes decoded native-endian, recovered the same way as
-// pkg/ebpf.AddrFromU32 (duplicated because pkg/enricher is cross-platform and
-// cannot import the linux-only pkg/ebpf). The previous version compared the raw
-// uint32 against the big-endian constant 0x7f000001, which never matched the
-// native-endian-loaded value on little-endian hosts — see DEC-009.
-func IsLoopback(srcIP, dstIP uint32) bool {
-	return addrFromU32(srcIP).IsLoopback() && addrFromU32(dstIP).IsLoopback()
-}
-
-// addrFromU32 mirrors pkg/ebpf.AddrFromU32; see DEC-009.
-func addrFromU32(v uint32) netip.Addr {
-	var b [4]byte
-	binary.NativeEndian.PutUint32(b[:], v)
-	return netip.AddrFrom4(b)
+// IsLoopback reports whether both endpoints are loopback — the
+// sidecar-internal / same-host case. netip.Addr.IsLoopback covers both IPv4
+// 127/8 and IPv6 ::1, so meshed IPv6 pods are de-duplicated too (DEC-012).
+// The agent decodes the family-tagged BPF address fields into netip.Addr at
+// the boundary before calling this (see pkg/ebpf.AddrFromFamily).
+func IsLoopback(srcAddr, dstAddr netip.Addr) bool {
+	return srcAddr.IsLoopback() && dstAddr.IsLoopback()
 }
