@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"runtime"
 	"sync"
 	"time"
@@ -20,10 +21,11 @@ import (
 )
 
 // FlowSnapshot is an aggregated flow from the flow_aggregates PERCPU_HASH map.
-// Per-CPU values are summed before delivery.
+// Per-CPU values are summed before delivery. Addresses are decoded family-aware
+// from the BPF flow_key (IPv4 or IPv6) at read time (DEC-012).
 type FlowSnapshot struct {
-	SrcIP           uint32
-	DstIP           uint32
+	SrcAddr         netip.Addr
+	DstAddr         netip.Addr
 	SrcPort         uint16
 	DstPort         uint16
 	PID             uint32
@@ -235,8 +237,8 @@ func (p *Poller) pollIterate() []FlowSnapshot {
 // sumPerCPU sums per-CPU FlowMetrics values into a single FlowSnapshot.
 func sumPerCPU(key bpf.FlowKey, perCPU []bpf.FlowMetrics) FlowSnapshot {
 	snap := FlowSnapshot{
-		SrcIP:     key.SrcIP,
-		DstIP:     key.DstIP,
+		SrcAddr:   key.SrcAddr(),
+		DstAddr:   key.DstAddr(),
 		SrcPort:   key.SrcPort,
 		DstPort:   key.DstPort,
 		PID:       key.PID,
@@ -267,8 +269,8 @@ func (p *Poller) pollQuic() []FlowSnapshot {
 	iter := p.quicMap.Iterate()
 	for iter.Next(&key, &values) {
 		snap := FlowSnapshot{
-			SrcIP:     key.SrcIP,
-			DstIP:     key.DstIP,
+			SrcAddr:   key.SrcAddr(),
+			DstAddr:   key.DstAddr(),
 			SrcPort:   key.SrcPort,
 			DstPort:   key.DstPort,
 			Protocol:  17, // UDP

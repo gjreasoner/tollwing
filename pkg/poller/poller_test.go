@@ -3,6 +3,7 @@
 package poller
 
 import (
+	"net/netip"
 	"testing"
 
 	bpf "github.com/tollwing/tollwing/pkg/ebpf"
@@ -10,8 +11,8 @@ import (
 
 func TestFlowSnapshot_Fields(t *testing.T) {
 	snap := FlowSnapshot{
-		SrcIP:     0x0A000001,
-		DstIP:     0x0A000002,
+		SrcAddr:   netip.MustParseAddr("10.0.0.1"),
+		DstAddr:   netip.MustParseAddr("10.0.0.2"),
 		SrcPort:   12345,
 		DstPort:   80,
 		PID:       42,
@@ -22,11 +23,34 @@ func TestFlowSnapshot_Fields(t *testing.T) {
 		ConnCount: 3,
 	}
 
-	if snap.SrcIP != 0x0A000001 {
-		t.Errorf("SrcIP = %d, want %d", snap.SrcIP, 0x0A000001)
+	if snap.SrcAddr.String() != "10.0.0.1" {
+		t.Errorf("SrcAddr = %v, want 10.0.0.1", snap.SrcAddr)
 	}
 	if snap.ConnCount != 3 {
 		t.Errorf("ConnCount = %d, want 3", snap.ConnCount)
+	}
+}
+
+// TestSumPerCPU_IPv6 verifies the poller decodes an AF_INET6 flow_key into an
+// IPv6 FlowSnapshot address (DEC-012).
+func TestSumPerCPU_IPv6(t *testing.T) {
+	src := netip.MustParseAddr("fd00::1").As16()
+	dst := netip.MustParseAddr("fd00::2").As16()
+	key := bpf.FlowKey{
+		Family:   bpf.AFInet6,
+		SrcIP6:   src,
+		DstIP6:   dst,
+		SrcPort:  1234,
+		DstPort:  443,
+		PID:      100,
+		Protocol: 6,
+	}
+	snap := sumPerCPU(key, []bpf.FlowMetrics{{TxBytes: 10, RxBytes: 5}})
+	if snap.SrcAddr.String() != "fd00::1" || snap.DstAddr.String() != "fd00::2" {
+		t.Fatalf("v6 decode: src=%v dst=%v, want fd00::1 / fd00::2", snap.SrcAddr, snap.DstAddr)
+	}
+	if snap.TxBytes != 10 || snap.RxBytes != 5 {
+		t.Fatalf("bytes tx=%d rx=%d, want 10/5", snap.TxBytes, snap.RxBytes)
 	}
 }
 
@@ -77,8 +101,8 @@ func TestSumPerCPU(t *testing.T) {
 
 	snap := sumPerCPU(key, perCPU)
 
-	if snap.SrcIP != key.SrcIP {
-		t.Errorf("SrcIP = %d, want %d", snap.SrcIP, key.SrcIP)
+	if snap.SrcAddr != key.SrcAddr() {
+		t.Errorf("SrcAddr = %v, want %v", snap.SrcAddr, key.SrcAddr())
 	}
 	if snap.DstPort != 80 {
 		t.Errorf("DstPort = %d, want 80", snap.DstPort)

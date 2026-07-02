@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"sync"
 	"time"
 	"unsafe"
@@ -174,9 +175,10 @@ func (it *Iterator) snapshot(prog *ebpf.Program, storageMap *ebpf.Map) {
 
 // FormatSnapshot returns a human-readable summary.
 func FormatSnapshot(s CostSnapshot) string {
+	src := netip.AddrPortFrom(s.FlowKey.SrcAddr(), s.FlowKey.SrcPort)
+	dst := netip.AddrPortFrom(s.FlowKey.DstAddr(), s.FlowKey.DstPort)
 	return fmt.Sprintf("src=%s dst=%s tx=%d rx=%d retx=%d cgroup=%d active=%s",
-		FormatIPPort(s.FlowKey.SrcIP, s.FlowKey.SrcPort),
-		FormatIPPort(s.FlowKey.DstIP, s.FlowKey.DstPort),
+		src, dst,
 		s.TxBytes, s.RxBytes, s.RetransmitBytes,
 		s.CgroupID, s.ActiveSince)
 }

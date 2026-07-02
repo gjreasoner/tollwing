@@ -150,11 +150,23 @@ func (z *ZoneResolver) SetCIDRZones(entries map[netip.Prefix]string) {
 	z.mu.Unlock()
 }
 
+// AWS IMDS is reachable at the IPv4 link-local 169.254.169.254 and, on
+// IPv6-enabled instances, at the IPv6 ULA [fd00:ec2::254] (RFC-style ULA
+// endpoint documented by AWS). An IPv6-only node can reach only the latter, so
+// we try IPv4 first (fast, ubiquitous) then fall back to IPv6 (DEC-012).
+const (
+	awsIMDSv4Base = "http://169.254.169.254"
+	awsIMDSv6Base = "http://[fd00:ec2::254]"
+)
+
 // queryIMDS fetches the availability zone from the instance metadata service.
 func (z *ZoneResolver) queryIMDS(ctx context.Context, provider CloudProvider) (string, error) {
 	switch provider {
 	case ProviderAWS:
-		return imdsGet(ctx, "http://169.254.169.254/latest/meta-data/placement/availability-zone", map[string]string{})
+		return imdsGetFirst(ctx, []string{
+			awsIMDSv4Base + "/latest/meta-data/placement/availability-zone",
+			awsIMDSv6Base + "/latest/meta-data/placement/availability-zone",
+		}, map[string]string{})
 	case ProviderGCP:
 		// GCP returns "projects/<id>/zones/<zone>" — extract the zone part.
 		raw, err := imdsGet(ctx, "http://metadata.google.internal/computeMetadata/v1/instance/zone", map[string]string{
@@ -186,7 +198,8 @@ func detectProvider(ctx context.Context) CloudProvider {
 	}
 
 	probes := []probe{
-		{ProviderAWS, "http://169.254.169.254/latest/meta-data/", nil},
+		{ProviderAWS, awsIMDSv4Base + "/latest/meta-data/", nil},
+		{ProviderAWS, awsIMDSv6Base + "/latest/meta-data/", nil}, // IPv6-only nodes
 		{ProviderGCP, "http://metadata.google.internal/", map[string]string{"Metadata-Flavor": "Google"}},
 		{ProviderAzure, "http://169.254.169.254/metadata/instance?api-version=2021-02-01", map[string]string{"Metadata": "true"}},
 	}
@@ -230,6 +243,23 @@ func detectProvider(ctx context.Context) CloudProvider {
 }
 
 // imdsGet performs a simple HTTP GET to an IMDS endpoint.
+// imdsGetFirst tries each URL in order, returning the first successful
+// response. Used to fall back from the IPv4 IMDS endpoint to the IPv6 one on
+// IPv6-only nodes (DEC-012).
+func imdsGetFirst(ctx context.Context, urls []string, headers map[string]string) (string, error) {
+	var err error
+	for _, u := range urls {
+		var v string
+		if v, err = imdsGet(ctx, u, headers); err == nil {
+			return v, nil
+		}
+	}
+	if err == nil {
+		err = fmt.Errorf("no IMDS endpoints provided")
+	}
+	return "", err
+}
+
 func imdsGet(ctx context.Context, url string, headers map[string]string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()

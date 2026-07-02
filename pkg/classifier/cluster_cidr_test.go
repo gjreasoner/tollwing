@@ -1,19 +1,16 @@
 package classifier
 
 import (
-	"encoding/binary"
 	"log/slog"
 	"net/netip"
 	"testing"
 )
 
-// nboFromAddr builds the uint32 IPv4 value the way the BPF data plane delivers
-// it (network-order bytes, native-endian decoded) — the faithful inverse of
-// pkg/classifier's nboToAddr. See DEC-009.
-func nboFromAddr(t *testing.T, s string) uint32 {
+// nboFromAddr parses an address string into a netip.Addr — the form the agent
+// hands to Classify after decoding the BPF address fields (DEC-012).
+func nboFromAddr(t *testing.T, s string) netip.Addr {
 	t.Helper()
-	b := netip.MustParseAddr(s).As4()
-	return binary.NativeEndian.Uint32(b[:])
+	return netip.MustParseAddr(s)
 }
 
 func TestClassify_ClusterInternalBeatsRFC1918Fallback(t *testing.T) {
@@ -34,8 +31,8 @@ func TestClassify_ClusterInternalBeatsRFC1918Fallback(t *testing.T) {
 	c.SetClusterCIDRs([]netip.Prefix{netip.MustParsePrefix("100.64.0.0/16")})
 
 	r := c.Classify(FlowInfo{
-		SrcIP: nboFromAddr(t, "100.64.0.5"),
-		DstIP: nboFromAddr(t, "100.64.0.6"),
+		SrcAddr: nboFromAddr(t, "100.64.0.5"),
+		DstAddr: nboFromAddr(t, "100.64.0.6"),
 	})
 	if r.Type != SameZone {
 		t.Errorf("got %s, want same_zone (cluster-internal beats RFC1918 fallback)", r.Type)
@@ -47,8 +44,8 @@ func TestClassify_NoClusterCIDRStillFallsThroughToInternetEgress(t *testing.T) {
 	// (which is NOT in RFC 1918) is still classified as external.
 	c := New(NewZoneResolver(slog.Default()))
 	r := c.Classify(FlowInfo{
-		SrcIP: nboFromAddr(t, "10.0.0.1"),
-		DstIP: nboFromAddr(t, "100.64.0.5"), // RFC 6598, not 1918
+		SrcAddr: nboFromAddr(t, "10.0.0.1"),
+		DstAddr: nboFromAddr(t, "100.64.0.5"), // RFC 6598, not 1918
 	})
 	if r.Type != InternetEgress {
 		t.Errorf("got %s, want internet_egress without SetClusterCIDRs", r.Type)
@@ -67,8 +64,8 @@ func TestClassify_RFC1918StillWorks(t *testing.T) {
 	resolver.SetIPZone(dst, "us-east-1a")
 
 	r := c.Classify(FlowInfo{
-		SrcIP: nboFromAddr(t, "10.0.1.5"),
-		DstIP: nboFromAddr(t, "10.0.2.5"),
+		SrcAddr: nboFromAddr(t, "10.0.1.5"),
+		DstAddr: nboFromAddr(t, "10.0.2.5"),
 	})
 	if r.Type != SameZone {
 		t.Errorf("got %s, want same_zone for RFC1918 same-zone flow", r.Type)
@@ -118,8 +115,8 @@ func TestClassify_SidecarHintWinsEverything(t *testing.T) {
 	// service_mesh_internal — we want the operator to see mesh overhead
 	// as a distinct line item, not folded into cross-AZ.
 	r := c.Classify(FlowInfo{
-		SrcIP:     nboFromAddr(t, "10.0.1.5"),
-		DstIP:     nboFromAddr(t, "10.0.2.5"),
+		SrcAddr:     nboFromAddr(t, "10.0.1.5"),
+		DstAddr:     nboFromAddr(t, "10.0.2.5"),
 		IsSidecar: true,
 	})
 	if r.Type != ServiceMeshInternal {
@@ -130,8 +127,8 @@ func TestClassify_SidecarHintWinsEverything(t *testing.T) {
 func TestClassify_LoopbackIsIntraNode(t *testing.T) {
 	c := New(NewZoneResolver(slog.Default()))
 	r := c.Classify(FlowInfo{
-		SrcIP: nboFromAddr(t, "127.0.0.1"),
-		DstIP: nboFromAddr(t, "127.0.0.1"),
+		SrcAddr: nboFromAddr(t, "127.0.0.1"),
+		DstAddr: nboFromAddr(t, "127.0.0.1"),
 	})
 	if r.Type != IntraNode {
 		t.Errorf("got %s, want intra_node for loopback flow", r.Type)
@@ -141,8 +138,8 @@ func TestClassify_LoopbackIsIntraNode(t *testing.T) {
 func TestClassify_ExplicitIntraNodeHint(t *testing.T) {
 	c := New(NewZoneResolver(slog.Default()))
 	r := c.Classify(FlowInfo{
-		SrcIP:     nboFromAddr(t, "10.244.0.5"),
-		DstIP:     nboFromAddr(t, "10.244.0.6"),
+		SrcAddr:     nboFromAddr(t, "10.244.0.5"),
+		DstAddr:     nboFromAddr(t, "10.244.0.6"),
 		IntraNode: true,
 	})
 	if r.Type != IntraNode {
@@ -180,8 +177,8 @@ func TestClassify_ConcurrentSetAndClassify(t *testing.T) {
 			default:
 			}
 			c.Classify(FlowInfo{
-				SrcIP: nboFromAddr(t, "100.64.0.1"),
-				DstIP: nboFromAddr(t, "100.64.0.2"),
+				SrcAddr: nboFromAddr(t, "100.64.0.1"),
+				DstAddr: nboFromAddr(t, "100.64.0.2"),
 			})
 		}
 	}()

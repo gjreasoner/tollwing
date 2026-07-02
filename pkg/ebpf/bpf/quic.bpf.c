@@ -84,6 +84,8 @@ int tollwing_quic_egress(struct __sk_buff *skb)
 	__u16 eth_proto = *(__u16 *)(data + 12); // h_proto at offset 12
 
 	__u32 saddr = 0, daddr = 0;
+	__u8  saddr6[16] = {}, daddr6[16] = {};
+	__u8  family = AF_INET;
 	__u16 udp_offset;
 
 	if (eth_proto == bpf_htons(ETH_P_IP)) {
@@ -115,16 +117,12 @@ int tollwing_quic_egress(struct __sk_buff *skb)
 		if (next_header != IPPROTO_UDP)
 			return TC_ACT_OK;
 
-		// IPv6 addresses are truncated to the first 4 bytes for the flow
-		// key. This is a known limitation: IPv6 addresses sharing the
-		// same /32 prefix will collide. Full IPv6 tracking would require
-		// a larger key struct (32 bytes per address) which significantly
-		// increases per-CPU memory usage in the PERCPU_HASH map. IPv6
-		// QUIC flows are rare in Kubernetes; this trade-off is acceptable
-		// for now. When full IPv6 is needed, extend quic_flow_key to
-		// include struct in6_addr for both src and dst.
-		saddr = *(__u32 *)(ip6_start + 8);  // src_addr[0:4]
-		daddr = *(__u32 *)(ip6_start + 24); // dst_addr[0:4]
+		// Capture the full 16-byte source and destination addresses. The
+		// flow key carries them alongside a family tag so IPv6 QUIC flows
+		// are tracked without collision (previously truncated to /32).
+		family = AF_INET6;
+		__builtin_memcpy(saddr6, ip6_start + 8, 16);  // src_addr[0:16]
+		__builtin_memcpy(daddr6, ip6_start + 24, 16); // dst_addr[0:16]
 		udp_offset = ETH_HLEN + IP6_HLEN;
 	} else {
 		return TC_ACT_OK;
@@ -172,6 +170,11 @@ int tollwing_quic_egress(struct __sk_buff *skb)
 	key.dst_ip   = daddr;
 	key.src_port = src_port;
 	key.dst_port = dst_port;
+	key.family   = family;
+	if (family == AF_INET6) {
+		__builtin_memcpy(key.src_ip6, saddr6, 16);
+		__builtin_memcpy(key.dst_ip6, daddr6, 16);
+	}
 
 	__u64 pkt_bytes = (__u64)(data_end - data);
 	__u64 now = bpf_ktime_get_ns();

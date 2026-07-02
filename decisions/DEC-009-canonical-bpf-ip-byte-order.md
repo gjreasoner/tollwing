@@ -99,6 +99,11 @@ Put the canonical decoder in a new low-level cross-platform package imported by 
 
 ## Related decisions
 
+- [DEC-012](DEC-012-dual-stack-ipv6-nat64.md) — refines this: the `uint32`
+  native-endian decode becomes the IPv4 leg of the family-aware `AddrFromFamily`
+  decoder, and the two cross-platform mirrors this ADR introduced
+  (`pkg/classifier.nboToAddr`, `pkg/enricher.addrFromU32`) are removed in favor
+  of decoding once at the `pkg/ebpf` boundary into `netip.Addr`.
 - [DEC-008](DEC-008-local-proof-simulation-suite.md) — the simulation suite whose L2b real-agent tier found this; this is L2b's headline finding.
 - [DEC-002](DEC-002-socket-level-ebpf-hooks.md) / [DEC-003](DEC-003-two-phase-pre-dnat-capture.md) — the socket-level hooks and two-phase capture that produce these IP fields.
 - [DEC-007](DEC-007-canonical-traffic-type-literals-p6-ratchet.md) — single-sourced enum literals; the same P6 "no drift" family as this fix.

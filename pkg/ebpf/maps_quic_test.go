@@ -8,10 +8,11 @@ import (
 )
 
 func TestQuicFlowKeyStructSize(t *testing.T) {
-	// QuicFlowKey: src_ip(4) + dst_ip(4) + src_port(2) + dst_port(2) = 12
+	// QuicFlowKey (DEC-012, dual-stack): src_ip(4) + dst_ip(4) + src_port(2) +
+	// dst_port(2) + family(1) + pad(3) + src_ip6(16) + dst_ip6(16) = 48
 	got := unsafe.Sizeof(QuicFlowKey{})
-	if got != 12 {
-		t.Errorf("sizeof(QuicFlowKey) = %d, want 12", got)
+	if got != 48 {
+		t.Errorf("sizeof(QuicFlowKey) = %d, want 48", got)
 	}
 }
 

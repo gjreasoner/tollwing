@@ -13,6 +13,7 @@ The audience explicitly includes **AI agents**: an ADR is how a future agent inh
 <!-- INDEX:BEGIN -->
 | ID | Title | Status | Date | Principles |
 |---|---|---|---|---|
+| [DEC-012](DEC-012-dual-stack-ipv6-nat64.md) | Carry addresses family-tagged end-to-end; recover DNS64/NAT64 intent (IPv6-only cluster support) | ACCEPTED | 2026-07-02 | P1, P2, P3, P4, P5, P6, P11 |
 | [DEC-011](DEC-011-float-cost-accumulation-round-at-emit.md) | Accumulate network cost in full-precision float dollars; round once at emit (fix sub-micro-dollar flow truncation) | ACCEPTED | 2026-05-30 | P1, P2, P4, P6, P11 |
 | [DEC-010](DEC-010-clusterip-dialer-side-cross-az-attribution.md) | Leave the ClusterIP dialer-side leg Unknown; cross-AZ dedup/attribution is a control-plane job | ACCEPTED | 2026-05-30 | P1, P2, P4, P5 |
 | [DEC-009](DEC-009-canonical-bpf-ip-byte-order.md) | Define one canonical byte order for BPF-delivered IP fields (fix cross-AZ misclassification) | ACCEPTED | 2026-05-30 | P2, P3, P4, P5, P6, P11 |

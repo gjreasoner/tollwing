@@ -10,17 +10,13 @@ import (
 
 func TestIterOutputStructSize(t *testing.T) {
 	// IterOutput must match struct iter_output in iter.bpf.c.
-	// Layout (with Go's natural alignment — matches BPF C's):
-	//   FlowKey:        20 bytes of fields + 4 bytes padding to
-	//                   align the next uint64 = 24 bytes
+	// Dual-stack layout (DEC-012), with Go's natural alignment (== BPF C's):
+	//   FlowKey:        52 bytes of fields + 4 bytes padding to
+	//                   align the next uint64 = 56 bytes
 	//   6 × uint64:     48 bytes
 	//   ----------
-	//   Total:          72 bytes
-	// The previous formula `Sizeof(FlowKey{}) + 6*8` was wrong —
-	// it ignored the 4-byte trailing pad inserted before the
-	// first uint64 field. We assert the concrete byte count so
-	// future changes to either side surface immediately.
-	const want = 72
+	//   Total:          104 bytes
+	const want = 104
 	got := unsafe.Sizeof(IterOutput{})
 	if got != want {
 		t.Errorf("sizeof(IterOutput) = %d, want %d", got, want)
@@ -61,10 +57,9 @@ func TestFormatSnapshot(t *testing.T) {
 }
 
 func TestSkCostMetaStructSize(t *testing.T) {
-	// SkCostMeta mirrors sk_cost_meta: FlowKey aligned-to-24
-	// (20 fields + 4 trailing pad before next u64) + 5×u64
-	// (40) = 64 bytes.
-	const want = 64
+	// SkCostMeta mirrors sk_cost_meta (DEC-012): FlowKey aligned-to-56
+	// (52 fields + 4 trailing pad before next u64) + 5×u64 (40) = 96 bytes.
+	const want = 96
 	got := unsafe.Sizeof(SkCostMeta{})
 	if got != want {
 		t.Errorf("sizeof(SkCostMeta) = %d, want %d", got, want)

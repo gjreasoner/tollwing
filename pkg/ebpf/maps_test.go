@@ -10,10 +10,13 @@ import (
 )
 
 func TestFlowKey_Size(t *testing.T) {
-	// FlowKey must match the C struct flow_key exactly: 20 bytes.
-	// 4+4+2+2+4+1+1+2 = 20
-	if got := unsafe.Sizeof(FlowKey{}); got != 20 {
-		t.Errorf("FlowKey size = %d, want 20", got)
+	// FlowKey must match the C struct flow_key exactly (DEC-012, dual-stack):
+	//   IPv4 fields + family/pad: 4+4+2+2+4+1+1+1+1 = 20
+	//   SrcIP6 + DstIP6:          32 (2 × [16]byte)
+	//   ----------
+	//   Total:                    52
+	if got := unsafe.Sizeof(FlowKey{}); got != 52 {
+		t.Errorf("FlowKey size = %d, want 52", got)
 	}
 }
 
@@ -57,6 +60,30 @@ func TestConnInfo_Size(t *testing.T) {
 	got := unsafe.Sizeof(ConnInfo{})
 	if got != want {
 		t.Errorf("ConnInfo size = %d, want %d", got, want)
+	}
+}
+
+// TestEventStruct_Sizes pins the Go event/key struct sizes to the C structs in
+// maps.h (verified against a host compile of maps.h). The ringbuf reader in
+// loader.go unsafe-casts raw kernel bytes onto these structs and cilium/ebpf
+// validates map key sizes against BTF at load, so any drift here is a silent
+// corruption / load failure. Dual-stack layout (DEC-012).
+func TestEventStruct_Sizes(t *testing.T) {
+	cases := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"ConnectEvent", unsafe.Sizeof(ConnectEvent{}), 72},
+		{"EstablishEvent", unsafe.Sizeof(EstablishEvent{}), 120},
+		{"CloseEvent", unsafe.Sizeof(CloseEvent{}), 136},
+		{"OriginalDst", unsafe.Sizeof(OriginalDst{}), 56},
+		{"SkCostMeta", unsafe.Sizeof(SkCostMeta{}), 96},
+	}
+	for _, c := range cases {
+		if c.got != c.want {
+			t.Errorf("%s size = %d, want %d", c.name, c.got, c.want)
+		}
 	}
 }
 
@@ -108,6 +135,29 @@ func TestFormatIPPort(t *testing.T) {
 func TestAddrFromU32_RealByteOrder(t *testing.T) {
 	if got := AddrFromU32(bpfIPv4("10.96.14.74")).String(); got != "10.96.14.74" {
 		t.Fatalf("AddrFromU32 = %q, want 10.96.14.74 (IP byte order reversed — DEC-009)", got)
+	}
+}
+
+// TestAddrFromFamily_DualStack verifies the family-aware decoder returns a
+// correct IPv4 address for AF_INET and a correct IPv6 address for AF_INET6,
+// reading the byte array directly for v6 (no endianness reinterpretation) — the
+// dual-stack contract of DEC-012.
+func TestAddrFromFamily_DualStack(t *testing.T) {
+	// IPv4: family AFInet, v4 field carries native-endian network bytes.
+	if got := AddrFromFamily(AFInet, bpfIPv4("10.96.14.74"), [16]byte{}).String(); got != "10.96.14.74" {
+		t.Errorf("v4 decode = %q, want 10.96.14.74", got)
+	}
+	// IPv6: family AFInet6, 16-byte array holds the address in network order.
+	v6 := netip.MustParseAddr("fd00:10:244::3")
+	if got := AddrFromFamily(AFInet6, 0, v6.As16()).String(); got != "fd00:10:244::3" {
+		t.Errorf("v6 decode = %q, want fd00:10:244::3", got)
+	}
+	// A FlowKey tagged AFInet6 decodes both endpoints from the v6 arrays.
+	src := netip.MustParseAddr("fd00::1").As16()
+	dst := netip.MustParseAddr("fd00::2").As16()
+	k := FlowKey{Family: AFInet6, SrcIP6: src, DstIP6: dst}
+	if k.SrcAddr().String() != "fd00::1" || k.DstAddr().String() != "fd00::2" {
+		t.Errorf("FlowKey v6 decode: src=%v dst=%v", k.SrcAddr(), k.DstAddr())
 	}
 }
 

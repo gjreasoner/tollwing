@@ -3,7 +3,6 @@
 package classifier
 
 import (
-	"encoding/binary"
 	"net/netip"
 	"sync"
 )
@@ -77,10 +76,15 @@ func (t TrafficType) IsFree() bool {
 }
 
 // FlowInfo contains the information needed to classify a flow.
+//
+// Addresses are netip.Addr (dual-stack: IPv4 or IPv6). The agent decodes the
+// family-tagged BPF fields into netip.Addr at the boundary (pkg/ebpf,
+// pkg/poller) so the classifier is address-family agnostic (DEC-012). A zero
+// (invalid) OriginalDstAddr means the flow was not DNATed.
 type FlowInfo struct {
-	SrcIP           uint32 // BPF IP field: network-order bytes, native-endian decoded (DEC-009)
-	DstIP           uint32 // BPF IP field: network-order bytes, native-endian decoded (DEC-009)
-	OriginalDstIP   uint32 // pre-DNAT IP (same encoding), 0 if no DNAT
+	SrcAddr         netip.Addr
+	DstAddr         netip.Addr
+	OriginalDstAddr netip.Addr // pre-DNAT address; invalid if no DNAT
 	SrcPort         uint16
 	DstPort         uint16
 	OriginalDstPort uint16
@@ -120,6 +124,11 @@ type Classifier struct {
 	mu              sync.RWMutex
 	clusterPrefixes []netip.Prefix
 
+	// nat64Prefixes are the NAT64/DNS64 prefixes whose synthesized IPv6
+	// destinations are unmapped to their embedded IPv4 before classification
+	// (DEC-012). Empty means the well-known 64:ff9b::/96 (see nat64.go).
+	nat64Prefixes []netip.Prefix
+
 	natGatewayIPs map[netip.Addr]bool
 }
 
@@ -149,7 +158,7 @@ func New(resolver *ZoneResolver) *Classifier {
 // to such pods is incorrectly classified as InternetEgress and the
 // flagship per-traffic-type breakdown lies on those clusters.
 func (c *Classifier) Classify(flow FlowInfo) Result {
-	dstAddr := nboToAddr(flow.DstIP)
+	dstAddr := flow.DstAddr
 	result := Result{}
 
 	// Step 1: explicit sidecar hint from the enricher beats everything
@@ -162,10 +171,20 @@ func (c *Classifier) Classify(flow FlowInfo) Result {
 
 	// Step 2: explicit intra-node hint OR a loopback destination
 	// (the kernel never put it on the wire — always free, always
-	// distinct from same-zone in our reporting).
+	// distinct from same-zone in our reporting). Covers 127/8 and ::1.
 	if flow.IntraNode || dstAddr.IsLoopback() {
 		result.Type = IntraNode
 		return result
+	}
+
+	// Step 2b: DNS64/NAT64 — a destination synthesized into the NAT64
+	// prefix (default 64:ff9b::/96) is really an IPv4 target reached via a
+	// stateful NAT64 gateway. Recover the embedded IPv4 and classify on the
+	// TRUE destination so an IPv6-only+DNS64 cluster reports the same cost
+	// class it would on IPv4 (P5), instead of defaulting every such flow to
+	// internet_egress (DEC-012).
+	if v4, ok := c.unmapNAT64(dstAddr); ok {
+		dstAddr = v4
 	}
 
 	// Step 3: cluster-internal CIDRs (operator-supplied or informer-fed).
@@ -173,7 +192,7 @@ func (c *Classifier) Classify(flow FlowInfo) Result {
 		return c.classifyInternal(flow, dstAddr, &result)
 	}
 
-	// Step 4: RFC 1918 / link-local fallback.
+	// Step 4: RFC 1918 / ULA / link-local fallback.
 	if isPrivate(dstAddr) {
 		return c.classifyInternal(flow, dstAddr, &result)
 	}
@@ -248,7 +267,7 @@ func (c *Classifier) ClusterCIDRs() []netip.Prefix {
 }
 
 func (c *Classifier) classifyInternal(flow FlowInfo, dstAddr netip.Addr, result *Result) Result {
-	srcAddr := nboToAddr(flow.SrcIP)
+	srcAddr := flow.SrcAddr
 
 	c.mu.RLock()
 	isNAT := c.natGatewayIPs[dstAddr]
@@ -340,20 +359,11 @@ func (c *Classifier) SetVPCEndpointCIDRs(cidrs []netip.Prefix) {
 
 // helpers
 
-// nboToAddr converts a uint32 IPv4 field from the BPF data plane into a
-// netip.Addr. The kernel stores the address in network byte order and the BPF
-// struct is decoded native-endian, so the bytes are recovered with the same
-// native endianness — a big-endian decode reverses the octets (the cross-AZ
-// misclassification bug, DEC-009). This intentionally mirrors
-// pkg/ebpf.AddrFromU32; it is duplicated here only because pkg/classifier is
-// cross-platform and must not import the linux-only pkg/ebpf. Keep in sync.
-func nboToAddr(v uint32) netip.Addr {
-	var b [4]byte
-	binary.NativeEndian.PutUint32(b[:], v)
-	return netip.AddrFrom4(b)
-}
-
-// isPrivate checks if an address is in RFC 1918 / RFC 6598 private ranges.
+// isPrivate checks whether an address is cluster-adjacent / non-routable:
+// RFC 1918 + RFC 4193 IPv6 ULA (fc00::/7) via netip's IsPrivate, plus loopback
+// (127/8, ::1) and link-local (169.254/16, fe80::/10). All predicates are
+// address-family agnostic, so IPv6-only clusters are covered without hardcoded
+// CIDRs (DEC-012).
 func isPrivate(addr netip.Addr) bool {
 	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast()
 }

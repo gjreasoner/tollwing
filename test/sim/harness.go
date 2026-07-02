@@ -6,10 +6,8 @@
 package sim
 
 import (
-	"encoding/binary"
 	"io"
 	"log/slog"
-	"net/netip"
 	"time"
 
 	"github.com/tollwing/tollwing/pkg/classifier"
@@ -69,8 +67,8 @@ func measure(s *scenario.Scenario) []edgeMeasurement {
 		srcIP, _ := s.ServiceIP(e.From)
 		dstIP, _ := s.DstIP(e.To)
 		res := cls.Classify(classifier.FlowInfo{
-			SrcIP:     addrToNBO(srcIP),
-			DstIP:     addrToNBO(dstIP),
+			SrcAddr:   srcIP,
+			DstAddr:   dstIP,
 			IsSidecar: e.Sidecar,
 			IntraNode: e.IntraNode,
 		})
@@ -150,15 +148,4 @@ func rateCard(provider, region string) *cost.RateCard {
 	default: // "" or "aws"
 		return cost.DefaultAWSRateCard(region)
 	}
-}
-
-// addrToNBO builds the uint32 the classifier's FlowInfo expects, the way the
-// BPF data plane delivers it: network-order bytes loaded native-endian (the
-// inverse of pkg/classifier's nboToAddr). Building it native-endian rather than
-// big-endian keeps the simulation faithful to the real decode path the L2b tier
-// exercises — a big-endian build here would re-mask the cross-AZ
-// misclassification bug at L0/L1/L2a. See DEC-009.
-func addrToNBO(a netip.Addr) uint32 {
-	b := a.As4()
-	return binary.NativeEndian.Uint32(b[:])
 }

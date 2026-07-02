@@ -99,14 +99,17 @@ struct {
 // ============================================================================
 
 struct flow_key {
-	__u32 src_ip;
-	__u32 dst_ip;
+	__u32 src_ip;             // IPv4 (network byte order), 0 for IPv6
+	__u32 dst_ip;             // IPv4 (network byte order), 0 for IPv6
 	__u16 src_port;
 	__u16 dst_port;
 	__u32 pid;
 	__u8  protocol;
 	__u8  direction;
-	__u16 pad;
+	__u8  family;             // AF_INET=2, AF_INET6=10 — disambiguates v4 vs v6 keys
+	__u8  pad;
+	__u8  src_ip6[16];        // IPv6 source (for AF_INET6), zero for IPv4
+	__u8  dst_ip6[16];        // IPv6 destination (for AF_INET6), zero for IPv4
 };
 
 struct flow_metrics {
@@ -200,10 +203,14 @@ struct {
 // ============================================================================
 
 struct quic_flow_key {
-	__u32 src_ip;
-	__u32 dst_ip;
+	__u32 src_ip;             // IPv4 (network byte order), 0 for IPv6
+	__u32 dst_ip;             // IPv4 (network byte order), 0 for IPv6
 	__u16 src_port;
 	__u16 dst_port;
+	__u8  family;             // AF_INET=2, AF_INET6=10
+	__u8  pad[3];
+	__u8  src_ip6[16];        // IPv6 source (for AF_INET6), zero for IPv4
+	__u8  dst_ip6[16];        // IPv6 destination (for AF_INET6), zero for IPv4
 };
 
 struct quic_flow_metrics {
@@ -254,15 +261,17 @@ enum event_type {
 struct connect_event {
 	__u8  type;               // EVENT_CONNECT
 	__u8  protocol;           // IPPROTO_TCP or IPPROTO_UDP
-	__u16 pad;
+	__u8  family;             // AF_INET=2, AF_INET6=10
+	__u8  pad;
 	__u32 pid;
 	__u64 cookie;
 	__u64 cgroupid;
-	__u32 original_dst_ip;    // pre-DNAT destination IP
+	__u32 original_dst_ip;    // pre-DNAT destination IPv4 (0 for IPv6)
 	__u16 original_dst_port;  // pre-DNAT destination port
 	__u16 pad2;
 	__u64 timestamp_ns;
 	char  comm[16];           // process name
+	__u8  original_dst_ip6[16]; // pre-DNAT destination IPv6 (for AF_INET6)
 };
 
 // Emitted by sock_ops on ACTIVE_ESTABLISHED / PASSIVE_ESTABLISHED.
@@ -272,19 +281,22 @@ struct establish_event {
 	__u8  type;               // EVENT_ESTABLISH
 	__u8  direction;          // 0=outgoing (active), 1=incoming (passive)
 	__u8  protocol;
-	__u8  pad;
+	__u8  family;             // AF_INET=2, AF_INET6=10
 	__u32 pid;
 	__u64 cookie;
 	__u64 cgroupid;
-	__u32 src_ip;             // local IP
-	__u32 dst_ip;             // post-DNAT remote IP (actual backend pod)
+	__u32 src_ip;             // local IPv4 (0 for IPv6)
+	__u32 dst_ip;             // post-DNAT remote IPv4 (actual backend pod; 0 for IPv6)
 	__u16 src_port;
 	__u16 dst_port;           // post-DNAT remote port
-	__u32 original_dst_ip;    // pre-DNAT IP (ClusterIP), 0 if no DNAT
+	__u32 original_dst_ip;    // pre-DNAT IPv4 (ClusterIP), 0 if no DNAT / IPv6
 	__u16 original_dst_port;  // pre-DNAT port, 0 if no DNAT
 	__u16 pad2;
 	__u64 timestamp_ns;
 	char  comm[16];
+	__u8  src_ip6[16];        // local IPv6 (for AF_INET6)
+	__u8  dst_ip6[16];        // post-DNAT remote IPv6 (for AF_INET6)
+	__u8  original_dst_ip6[16]; // pre-DNAT IPv6 (ClusterIP), zero if no DNAT
 };
 
 // Emitted by sock_ops on TCP state change to CLOSE / CLOSE_WAIT / FIN_WAIT.
@@ -293,11 +305,11 @@ struct close_event {
 	__u8  type;               // EVENT_CLOSE
 	__u8  direction;
 	__u8  protocol;
-	__u8  pad;
+	__u8  family;             // AF_INET=2, AF_INET6=10
 	__u32 pid;
 	__u64 cookie;
-	__u32 src_ip;
-	__u32 dst_ip;
+	__u32 src_ip;             // IPv4 (0 for IPv6)
+	__u32 dst_ip;             // IPv4 (0 for IPv6)
 	__u16 src_port;
 	__u16 dst_port;
 	__u32 original_dst_ip;
@@ -310,4 +322,7 @@ struct close_event {
 	__u32 pad3;
 	__u64 duration_ns;        // elapsed since establish
 	__u64 timestamp_ns;
+	__u8  src_ip6[16];        // IPv6 source (for AF_INET6)
+	__u8  dst_ip6[16];        // IPv6 destination (for AF_INET6)
+	__u8  original_dst_ip6[16]; // pre-DNAT IPv6 (for AF_INET6)
 };

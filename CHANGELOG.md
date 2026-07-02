@@ -13,6 +13,22 @@ guarantees are defined in [`docs/governance/compatibility.md`](docs/governance/c
 ## [Unreleased]
 
 ### Added
+- **IPv6-only and dual-stack cluster support, including DNS64/NAT64** ([DEC-012](decisions/DEC-012-dual-stack-ipv6-nat64.md)):
+  the agent now attributes traffic correctly across all four modes — IPv4,
+  dual-stack, IPv6-only, and IPv6-only with DNS64. The BPF flow-aggregation key
+  and lifecycle events are now `family`-tagged and carry both IPv4 (`uint32`)
+  and IPv6 (`[16]byte`) addresses; userspace decodes family-aware into
+  `netip.Addr` at the `pkg/ebpf` boundary and the whole control plane
+  (classifier, intent cache, poller, enricher, agent) speaks `netip.Addr`.
+  Previously every IPv6 flow collapsed to `0.0.0.0` in the aggregation map and
+  IPv6 addresses never reached userspace. DNS64-synthesized destinations in the
+  NAT64 prefix (default `64:ff9b::/96`, configurable via
+  `Classifier.SetNAT64Prefixes`) are unmapped to their embedded IPv4 and
+  classified on the true target, so a DNS64→public flow reports
+  `internet_egress` rather than defaulting there blindly. Also: `cgroup/connect6`
+  now byte-counts IPv6 UDP (DNS-over-IPv6); `::1` loopback/sidecar dedup;
+  full-address (not /32-truncated) IPv6 QUIC tracking; pre-DNAT ClusterIP intent
+  recovery for IPv6 services.
 - **Engineering-governance system:** `CONSTITUTION.md` (twelve principles, P1–P12);
   `decisions/` (append-only ADRs with an auto-generated index); `docs/governance/`
   (audit playbook, conventions, compatibility policy, data-handling policy, quarterly
@@ -42,6 +58,14 @@ guarantees are defined in [`docs/governance/compatibility.md`](docs/governance/c
 - _(none)_
 
 ### Fixed
+- **Dual-stack drop-bugs (part of [DEC-012](decisions/DEC-012-dual-stack-ipv6-nat64.md)):**
+  the K8s informer indexed only the singular `Pod.Status.PodIP` and ignored the dual-stack
+  `Pod.Status.PodIPs` list, so flows on a dual-stack pod's second address family resolved to
+  no pod; the AWS provider unmarshaled `ipv6_prefixes` from `ip-ranges.json` and then
+  discarded them, so IPv6 service ranges never populated the VPC-endpoint/cloud-service
+  classification; and zone resolution queried only the IPv4 link-local IMDS
+  (`169.254.169.254`), unreachable on an IPv6-only node. All three now handle IPv6 (the AWS
+  IPv6 IMDS `[fd00:ec2::254]` is tried as a fallback).
 - **Cost counters under-reported to $0 for many-small-flow workloads:** the agent accumulated
   network cost as integer micro-USD floored *per flow* (`uint64(CostUSD * 1e6)`), so any flow
   costing less than `$0.000001` truncated to `0`. A tight client loop opens a distinct

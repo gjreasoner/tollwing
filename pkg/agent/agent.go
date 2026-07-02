@@ -434,9 +434,9 @@ func (a *Agent) handleEstablish(evt bpf.EstablishEvent) {
 
 	// Classify the flow.
 	result := a.classifier.Classify(classifier.FlowInfo{
-		SrcIP:           evt.SrcIP,
-		DstIP:           evt.DstIP,
-		OriginalDstIP:   evt.OriginalDstIP,
+		SrcAddr:         evt.SrcAddrIP(),
+		DstAddr:         evt.DstAddrIP(),
+		OriginalDstAddr: evt.OriginalDstAddrIP(),
 		SrcPort:         evt.SrcPort,
 		DstPort:         evt.DstPort,
 		OriginalDstPort: evt.OriginalDstPort,
@@ -448,10 +448,10 @@ func (a *Agent) handleEstablish(evt bpf.EstablishEvent) {
 	// the poll snapshot for one connection join. Removed again on close.
 	if evt.WasDNATed() {
 		a.intentCache.Put(intent.Key{
-			SrcIP: evt.SrcIP, DstIP: evt.DstIP,
+			SrcAddr: evt.SrcAddrIP(), DstAddr: evt.DstAddrIP(),
 			SrcPort: evt.SrcPort, DstPort: evt.DstPort,
 			PID: evt.PID, Protocol: evt.Protocol, Direction: evt.Direction,
-		}, intent.Dst{IP: evt.OriginalDstIP, Port: evt.OriginalDstPort})
+		}, intent.Dst{Addr: evt.OriginalDstAddrIP(), Port: evt.OriginalDstPort})
 	}
 
 	dir := "outgoing"
@@ -476,8 +476,7 @@ func (a *Agent) handleEstablish(evt bpf.EstablishEvent) {
 		attrs = append(attrs, "dst_zone", result.DstZone)
 	}
 	if a.dnsTracker != nil {
-		dstIP := ipFromUint32(evt.DstIP)
-		di := a.dnsTracker.Lookup(dstIP)
+		di := a.dnsTracker.Lookup(evt.DstAddrIP())
 		if di.Domain != "" {
 			attrs = append(attrs, "domain", di.Domain)
 		}
@@ -507,9 +506,9 @@ func (a *Agent) handleEstablish(evt bpf.EstablishEvent) {
 // handleClose logs connection teardown with final byte counters and classification.
 func (a *Agent) handleClose(evt bpf.CloseEvent) {
 	result := a.classifier.Classify(classifier.FlowInfo{
-		SrcIP:           evt.SrcIP,
-		DstIP:           evt.DstIP,
-		OriginalDstIP:   evt.OriginalDstIP,
+		SrcAddr:         evt.SrcAddrIP(),
+		DstAddr:         evt.DstAddrIP(),
+		OriginalDstAddr: evt.OriginalDstAddrIP(),
 		SrcPort:         evt.SrcPort,
 		DstPort:         evt.DstPort,
 		OriginalDstPort: evt.OriginalDstPort,
@@ -526,8 +525,7 @@ func (a *Agent) handleClose(evt bpf.CloseEvent) {
 	}
 
 	if a.dnsTracker != nil {
-		dstIP := ipFromUint32(evt.DstIP)
-		di := a.dnsTracker.Lookup(dstIP)
+		di := a.dnsTracker.Lookup(evt.DstAddrIP())
 		if di.Domain != "" {
 			attrs = append(attrs, "domain", di.Domain)
 		}
@@ -535,7 +533,7 @@ func (a *Agent) handleClose(evt bpf.CloseEvent) {
 			attrs = append(attrs, "cloud_service", di.Service)
 		}
 	}
-	if evt.OriginalDstIP != 0 {
+	if evt.WasDNATed() {
 		attrs = append(attrs, "original_dst", evt.OriginalDstAddr().String())
 	}
 
@@ -546,7 +544,7 @@ func (a *Agent) handleClose(evt bpf.CloseEvent) {
 	}
 	a.enricher.Evict(evt.PID)
 	a.intentCache.Delete(intent.Key{
-		SrcIP: evt.SrcIP, DstIP: evt.DstIP,
+		SrcAddr: evt.SrcAddrIP(), DstAddr: evt.DstAddrIP(),
 		SrcPort: evt.SrcPort, DstPort: evt.DstPort,
 		PID: evt.PID, Protocol: evt.Protocol, Direction: evt.Direction,
 	})
@@ -567,14 +565,14 @@ func (a *Agent) handlePoll(flows []poller.FlowSnapshot) {
 
 	for _, f := range flows {
 		// Sidecar dedup: detect loopback/sidecar-internal connections.
-		isSidecar := enricher.IsLoopback(f.SrcIP, f.DstIP) ||
+		isSidecar := enricher.IsLoopback(f.SrcAddr, f.DstAddr) ||
 			enricher.IsSidecarPort(f.SrcPort) ||
 			enricher.IsSidecarPort(f.DstPort) ||
 			a.sidecarDetector.IsSidecarProcess(f.PID)
 
 		result := a.classifier.Classify(classifier.FlowInfo{
-			SrcIP:   f.SrcIP,
-			DstIP:   f.DstIP,
+			SrcAddr: f.SrcAddr,
+			DstAddr: f.DstAddr,
 			SrcPort: f.SrcPort,
 			DstPort: f.DstPort,
 		})
@@ -611,10 +609,9 @@ func (a *Agent) handlePoll(flows []poller.FlowSnapshot) {
 		// configured.
 		var resolvedDomain, cloudService string
 		if a.dnsTracker != nil {
-			dstAddr := ipFromUint32(f.DstIP)
-			if dstAddr.IsValid() {
-				resolvedDomain = a.dnsTracker.LookupIP(dstAddr)
-				cloudService = a.dnsTracker.LookupService(dstAddr)
+			if f.DstAddr.IsValid() {
+				resolvedDomain = a.dnsTracker.LookupIP(f.DstAddr)
+				cloudService = a.dnsTracker.LookupService(f.DstAddr)
 			}
 		}
 
@@ -633,10 +630,10 @@ func (a *Agent) handlePoll(flows []poller.FlowSnapshot) {
 				}
 			}
 			if d, ok := a.intentCache.Get(intent.Key{
-				SrcIP: f.SrcIP, DstIP: f.DstIP,
+				SrcAddr: f.SrcAddr, DstAddr: f.DstAddr,
 				SrcPort: f.SrcPort, DstPort: f.DstPort,
 				PID: f.PID, Protocol: f.Protocol, Direction: f.Direction,
-			}); ok && d.IP != 0 {
+			}); ok && d.Addr.IsValid() {
 				// Per DEC-010: recover the dialed service IDENTITY from the
 				// pre-DNAT ClusterIP, but deliberately NOT a backend zone to
 				// re-derive result.Type. The dialer side only sees the zoneless
@@ -645,11 +642,11 @@ func (a *Agent) handlePoll(flows []poller.FlowSnapshot) {
 				// so reclassifying the dialer leg here would double-count (P4).
 				// Canonical dialer-attributed, deduped cross-AZ across the two
 				// endpoint views is cross-node work — a control-plane job (P1).
-				if ref, ok := a.informer.LookupClusterIP(ipFromUint32(d.IP).String()); ok {
+				if ref, ok := a.informer.LookupClusterIP(d.Addr.String()); ok {
 					dstNamespace, dstService = ref.Namespace, ref.Name
 				}
 			}
-			if dstMeta := a.informer.LookupPodIP(ipFromUint32(f.DstIP).String()); dstMeta != nil {
+			if dstMeta := a.informer.LookupPodIP(f.DstAddr.String()); dstMeta != nil {
 				dstPod = dstMeta.Name
 				if dstNamespace == "" {
 					dstNamespace = dstMeta.Namespace
@@ -702,7 +699,7 @@ func (a *Agent) handlePoll(flows []poller.FlowSnapshot) {
 			attrs := []any{
 				"pid", f.PID,
 				"comm", comm,
-				"dst", bpf.FormatIPPort(f.DstIP, f.DstPort),
+				"dst", netip.AddrPortFrom(f.DstAddr, f.DstPort).String(),
 				"traffic", result.Type.String(),
 				"tx", f.TxBytes,
 				"rx", f.RxBytes,
@@ -712,8 +709,7 @@ func (a *Agent) handlePoll(flows []poller.FlowSnapshot) {
 				attrs = append(attrs, "sidecar", true)
 			}
 			if a.dnsTracker != nil {
-				dstIP := ipFromUint32(f.DstIP)
-				di := a.dnsTracker.Lookup(dstIP)
+				di := a.dnsTracker.Lookup(f.DstAddr)
 				if di.Domain != "" {
 					attrs = append(attrs, "domain", di.Domain)
 				}
@@ -828,15 +824,4 @@ func shortID(id string) string {
 		return id[:12]
 	}
 	return id
-}
-
-// ipFromUint32 converts a uint32 IPv4 field from a BPF map/event into a
-// netip.Addr. Delegates to the single canonical BPF-field decoder so the
-// agent's DNS/pod-IP/ClusterIP lookups share the exact byte-order contract used
-// by classification and logging (network-order bytes, native-endian decoded —
-// DEC-009). The previous hand-rolled little-endian decode happened to be
-// correct on little-endian hosts but drifted from pkg/classifier's big-endian
-// decode; reconciling the two is what DEC-009 fixes.
-func ipFromUint32(ip uint32) netip.Addr {
-	return bpf.AddrFromU32(ip)
 }

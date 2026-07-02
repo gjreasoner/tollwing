@@ -1,7 +1,6 @@
 package classifier
 
 import (
-	"encoding/binary"
 	"log/slog"
 	"net/netip"
 	"testing"
@@ -50,17 +49,17 @@ func setupBenchClassifier() *Classifier {
 	return c
 }
 
-// nbo builds the uint32 IPv4 value from four octets the way the BPF data plane
-// delivers it (network-order bytes, native-endian decoded — DEC-009).
-func nbo(a, b, c, d byte) uint32 {
-	return binary.NativeEndian.Uint32([]byte{a, b, c, d})
+// addr builds a netip.Addr from four octets, matching how the agent decodes
+// BPF address fields before handing them to Classify (DEC-012).
+func addr(a, b, c, d byte) netip.Addr {
+	return netip.AddrFrom4([4]byte{a, b, c, d})
 }
 
 func BenchmarkClassify_SameZone(b *testing.B) {
 	c := setupBenchClassifier()
 	flow := FlowInfo{
-		SrcIP: nbo(10, 0, 1, 5),
-		DstIP: nbo(10, 0, 1, 10),
+		SrcAddr: addr(10, 0, 1, 5),
+		DstAddr: addr(10, 0, 1, 10),
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -72,8 +71,8 @@ func BenchmarkClassify_SameZone(b *testing.B) {
 func BenchmarkClassify_CrossAZ(b *testing.B) {
 	c := setupBenchClassifier()
 	flow := FlowInfo{
-		SrcIP: nbo(10, 0, 1, 5),
-		DstIP: nbo(10, 0, 10, 5),
+		SrcAddr: addr(10, 0, 1, 5),
+		DstAddr: addr(10, 0, 10, 5),
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -85,8 +84,8 @@ func BenchmarkClassify_CrossAZ(b *testing.B) {
 func BenchmarkClassify_InternetEgress(b *testing.B) {
 	c := setupBenchClassifier()
 	flow := FlowInfo{
-		SrcIP: nbo(10, 0, 1, 5),
-		DstIP: nbo(8, 8, 8, 8),
+		SrcAddr: addr(10, 0, 1, 5),
+		DstAddr: addr(8, 8, 8, 8),
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -98,8 +97,8 @@ func BenchmarkClassify_InternetEgress(b *testing.B) {
 func BenchmarkClassify_NATGateway(b *testing.B) {
 	c := setupBenchClassifier()
 	flow := FlowInfo{
-		SrcIP: nbo(10, 0, 1, 5),
-		DstIP: nbo(10, 0, 99, 1),
+		SrcAddr: addr(10, 0, 1, 5),
+		DstAddr: addr(10, 0, 99, 1),
 	}
 	b.ReportAllocs()
 	b.ResetTimer()

@@ -399,6 +399,20 @@ func fetchIPRanges(ctx context.Context, region string) (map[string][]netip.Prefi
 		svc := strings.ToLower(p.Service)
 		result[svc] = append(result[svc], prefix)
 	}
+	// IPv6 service ranges live in a separate array. Without these, an
+	// IPv6-only cluster cannot tell a VPC-endpoint / cloud-service flow from
+	// public egress and defaults every such flow to internet_egress (DEC-012).
+	for _, p := range doc.IPv6Prefixes {
+		if region != "" && p.Region != region && p.Region != "GLOBAL" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(p.IPv6Prefix)
+		if err != nil {
+			continue
+		}
+		svc := strings.ToLower(p.Service)
+		result[svc] = append(result[svc], prefix)
+	}
 
 	return result, nil
 }
